@@ -94,7 +94,7 @@ def run_re_models_deterministc_sync(ctx, config: DOCXToJSONSConfig, df_data: pd.
     dict_ann = read_ann_list(ctx.paths.data_intermediate / ctx.folder_and_archive_name / "ANN" / folder_input)
     df_ann = pd.DataFrame([{"archivo_origen": file_name, **ann_data} for file_name, ann_data in dict_ann.items()])
 
-    data_prepared_re, all_relation_labels_re, file_names_re, _ = prepare_data_re_SYNC(data=df_data, data_ann=df_ann, entity_label_1=entity_label_1, entity_label_2=entity_label_2, tokenizer=config.tokenizer_re[idx], w=2, v=1, token_distance_bins=config.re_token_distance_bins, negative_difficulty_by_bin=config.re_negative_difficulty_by_bin, print_warnings=False, return_tokenizer=False)
+    data_prepared_re, all_relation_labels_re, file_names_re, _ = prepare_data_re_SYNC(data=df_data, data_ann=df_ann, entity_label_1=entity_label_1, entity_label_2=entity_label_2, tokenizer=config.tokenizer_re[idx], w=2, v=1, padding=False, token_distance_bins=config.re_token_distance_bins, negative_difficulty_by_bin=config.re_negative_difficulty_by_bin, print_warnings=False, return_tokenizer=False)
     _, data_loader_full_re, _, _ = construct_loader_re_SYNC(data_prepared_re, None, file_names=file_names_re, label2id=config.label2id_RE[idx], id2label=config.id2label_RE[idx], seed=SEED, batch_size=32)
 
     results_re = run_re_classifier_SYNC(config.modelo_re[idx], data_loader=data_loader_full_re, device=ctx.device, id2label=config.id2label_RE[idx], train=False)

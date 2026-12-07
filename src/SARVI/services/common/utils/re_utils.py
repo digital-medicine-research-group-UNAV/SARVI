@@ -121,6 +121,7 @@ def make_entity_pairs(entities: list[dict[str, Any]], label_a: str, label_b: str
     left_entities = entities_with_label(entities, label_a)
     right_entities = entities_with_label(entities, label_b)
     pairs = []
+    seen = set()
 
     for first in left_entities:
         for second in right_entities:
@@ -134,7 +135,9 @@ def make_entity_pairs(entities: list[dict[str, Any]], label_a: str, label_b: str
                 continue
 
             ordered = tuple(sorted((first, second), key=lambda item: (int(item["start"]), int(item["end"]), str(item.get("id", "")))))
-            if ordered not in pairs:
+            pair_key = tuple(entity.get("id") for entity in ordered)
+            if pair_key not in seen:
+                seen.add(pair_key)
                 pairs.append(ordered)
 
     return sorted(pairs, key=lambda pair: (int(pair[0]["start"]), int(pair[1]["start"]), str(pair[0].get("id", "")), str(pair[1].get("id", ""))))
@@ -389,7 +392,7 @@ def build_re_input_ids_with_one_sep(tokenizer: Any, ids_a: list[int], ids_b: lis
 
     return [int(cls_token_id)] + list(ids_a) + [int(sep_token_id)] + list(ids_b)
 
-def pad_re_input(example: dict[str, Any]) -> tuple[list[int], list[int]]:
+def pad_re_input(example: dict[str, Any], max_length: int | None = None) -> tuple[list[int], list[int]]:
     """
     Pads a relation example and creates its attention mask.
 
@@ -403,7 +406,7 @@ def pad_re_input(example: dict[str, Any]) -> tuple[list[int], list[int]]:
         `tuple[list[int], list[int]]`
             - List of parsed, filtered, or generated values.
     """
-    max_length = int(example.get("max_length", len(example["input_ids"])))
+    max_length = int(max_length or example.get("max_length", len(example["input_ids"])))
     pad_length = max_length - len(example["input_ids"])
     if pad_length < 0:
         raise ValueError(f"RE example has length {len(example['input_ids'])} > max_length {max_length}")

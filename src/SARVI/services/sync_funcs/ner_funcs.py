@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import torch
+import warnings
 import numpy as np
 import pandas as pd
 from typing import Any, TYPE_CHECKING
@@ -94,12 +95,16 @@ def prepare_data(data: pd.DataFrame, padding: bool, tokenizer: Any, model: Any, 
         if ann_by_file is not None:
             ann_info = ann_by_file.get(text_info["archivo_origen"])
         elif data_ann is not None:
-            ann_info = data_ann.iloc[row_pos]
+            ann_info = data_ann.iloc[row_pos] if row_pos < len(data_ann) else None
         else:
             ann_info = None
 
         if data_ann is not None and ann_info is None:
-            raise ValueError(f"No annotation row found for file {text_info['archivo_origen']}")
+            warnings.warn(
+                f"No .ann annotation found for file {text_info['archivo_origen']}; skipping this text for NER prediction.",
+                RuntimeWarning,
+            )
+            continue
 
         windows_result = series_to_striding_ner_windows(text_info, ann_info, tokenizer=tokenizer, window_tokens=window_tokens_no_special, stride=stride, padding=padding, lemma=lemma)
         if ann_info is not None:
@@ -332,7 +337,12 @@ def run_span_nerclassifier(model: "Span_NERClassifier", data_loader: DataLoader,
                         dev_batch = move_batch_to_device(dev_batch, device)
 
                         dev_output = model(batch=dev_batch)
-                        model_outputs.append(detach_output(dev_output))
+                        # Training only needs the validation loss and predictions used
+                        # for early stopping. Retaining every hidden state for every
+                        # validation batch across epochs can consume tens of gigabytes
+                        # on CT-EBM-SP. Inference callers still receive model outputs.
+                        if return_predictions:
+                            model_outputs.append(detach_output(dev_output))
 
                         dev_logits = dev_output["logits"]
 
@@ -406,8 +416,15 @@ def run_span_nerclassifier(model: "Span_NERClassifier", data_loader: DataLoader,
         if best_model_state is not None:
             model.load_state_dict(best_model_state)
             model.to(device)
+        else:
+            # Keep the final state when a tiny or unusually filtered
+            # validation split contains no reportable labels. This mirrors the
+            # BIO trainer and prevents callers from receiving a null checkpoint.
+            best_epoch = len(loss_values)
+            best_model_state = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
     else:
         # ---- INFERENCE / EVALUATION ----
+        model = torch.compile(model)
         model.eval()
 
         eval_losses = []
@@ -716,6 +733,7 @@ def run_bio_nerclassifier(model: "BIO_NERClassifier", data_loader: DataLoader, d
             best_model_state = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
     else:
         # ---- INFERENCE / EVALUATION ----
+        model = torch.compile(model)
         model.eval()
 
         eval_losses = []

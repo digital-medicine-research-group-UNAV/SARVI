@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import torch
+import os
 import random
 import warnings
 import numpy as np
 import pandas as pd
 
 from typing import Any
+from concurrent.futures import ThreadPoolExecutor
 from tqdm.auto import tqdm
 from torch.utils.data import DataLoader
 
@@ -33,7 +35,7 @@ from ..common.utils.nn_utils import (
     ensure_entity_marker_tokens
 )
 from ..common.utils.re_utils import (
-    make_entity_pairs,
+    make_entity_pairs, sentence_spans_until_period, entity_sentence_index,
     middle_token_count_to_bin, resolve_max_length
 )
 from ..common.re_funcs import (
@@ -78,6 +80,7 @@ def prepare_data(data: pd.DataFrame, data_ann: pd.DataFrame, entity_label_1: str
     preparation_warnings = []
     file_names = []
     ann_by_file = {row[file_col]: row for _, row in data_ann.iterrows()}
+    executor = ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1))
 
     for _, text_info in tqdm(data.iterrows(), total=len(data), desc="Preparing data for RE prediction: Entity pairs and marked contexts", unit="text"):
         file_name = text_info[file_col]
@@ -85,16 +88,23 @@ def prepare_data(data: pd.DataFrame, data_ann: pd.DataFrame, entity_label_1: str
         ann_info = ann_by_file.get(file_name)
 
         if ann_info is None:
-            raise ValueError(f"No annotation row found for file {file_name}")
+            warning_message = f"No .ann annotation found for file {file_name}; skipping this text for RE prediction."
+            preparation_warnings.append({"file_name": file_name, "message": warning_message})
+            warnings.warn(warning_message, RuntimeWarning)
+            continue
 
         entities = parse_re_target_entities(ann_info, {entity_label_1, entity_label_2}, t_col=t_col)
         relations = [] if entity_label_1 == entity_label_2 else parse_re_relations(ann_info, r_col=r_col)
         pairs = make_entity_pairs(entities, entity_label_1, entity_label_2)
+        sentence_spans = sentence_spans_until_period(text)
+        for entity in entities:
+            entity["sentence_index"] = entity_sentence_index(entity, sentence_spans)
+        document_encoding = tokenizer_use(text, add_special_tokens=False, return_offsets_mapping=True, truncation=False) if pairs else None
+        prepared_pairs = executor.map(lambda pair: build_re_pair_window(text=text, left_entity=pair[0], right_entity=pair[1], tokenizer=tokenizer_use, max_length=resolved_max_length, w=w, v=v, padding=padding, sentence_spans=sentence_spans, document_encoding=document_encoding), pairs)
 
         examples = []
         relation_labels = []
-        for left_entity, right_entity in pairs:
-            example, warning_message = build_re_pair_window(text=text, left_entity=left_entity, right_entity=right_entity, tokenizer=tokenizer_use, max_length=resolved_max_length, w=w, v=v, padding=padding)
+        for (left_entity, right_entity), (example, warning_message) in zip(pairs, prepared_pairs):
             if warning_message is not None:
                 warning = {"file_name": file_name, "left_entity_id": left_entity.get("id"), "right_entity_id": right_entity.get("id"), "message": warning_message}
                 preparation_warnings.append(warning)
@@ -118,6 +128,8 @@ def prepare_data(data: pd.DataFrame, data_ann: pd.DataFrame, entity_label_1: str
         data_prepared.append(examples)
         all_relation_labels.append(relation_labels)
         file_names.append(file_name)
+
+    executor.shutdown()
 
     if return_tokenizer:
         return data_prepared, all_relation_labels, file_names, preparation_warnings, tokenizer_use
@@ -369,6 +381,7 @@ def run_re_classifier(model: "REClassifier", data_loader: DataLoader, device: to
             model.to(device)
     else:
         # ---- INFERENCE / EVALUATION ----
+        model = torch.compile(model)
         model.eval()
 
         eval_losses = []

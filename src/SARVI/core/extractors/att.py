@@ -76,7 +76,7 @@ def run(ctx, config: DOCXToJSONSConfig) -> None:
     dict_ann_att = read_ann_list(ctx.paths.data_intermediate / ctx.folder_and_archive_name / "ANN" / "RE/Time")
     df_ann_att = pd.DataFrame([{"archivo_origen": file_name, **ann_data} for file_name, ann_data in dict_ann_att.items()])
 
-    data_prepared_att, all_attribute_labels_att, file_names_att, _ = prepare_data_att_SYNC(data=df_data, data_ann=df_ann_att, entity_label="DISO", tokenizer=config.tokenizer_att[0], w=2, print_warnings=False, return_tokenizer=False)
+    data_prepared_att, all_attribute_labels_att, file_names_att, _ = prepare_data_att_SYNC(data=df_data, data_ann=df_ann_att, entity_label="DISO", tokenizer=config.tokenizer_att[0], w=2, padding=False, print_warnings=False, return_tokenizer=False)
     _, data_loader_full_att, _, _ = construct_loader_att_SYNC(data_prepared_att, None, file_names=file_names_att, label2id=config.label2id_ATT[0], id2label=config.id2label_ATT[0], seed=SEED, batch_size=32)
 
     results_att = run_att_classifier_SYNC(config.modelo_att[0], data_loader=data_loader_full_att, device=ctx.device, id2label=config.id2label_ATT[0], train=False)

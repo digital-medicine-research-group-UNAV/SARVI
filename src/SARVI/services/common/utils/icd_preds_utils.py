@@ -80,8 +80,9 @@ def annotation_row_for_data_row(data_row: pd.Series, data_ann: pd.DataFrame, row
         matches = data_ann[data_ann[file_col] == data_row[data_file_col]]
         if len(matches) > 0:
             return matches.iloc[0]
+        return None
 
-    return data_ann.iloc[row_pos]
+    return data_ann.iloc[row_pos] if row_pos < len(data_ann) else None
 
 def has_value(value) -> bool:
     """

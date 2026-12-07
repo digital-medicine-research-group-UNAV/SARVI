@@ -19,9 +19,6 @@ from .utils.ann_utils import(
 from .utils.span_utils import (
     merge_sentencepiece_words
 )
-from .utils.lemma_utils import (
-    load_lemmatizer, run_lemmatizer
-)
 from .utils.nn_utils import (
     checkpoint_state_dict, load_checkpoint_with_resized_head, build_inputs_with_special_tokens
 )
@@ -44,7 +41,7 @@ NER_WINDOW_LABELS = {"DISO", "Date", "LIVB", "Neg_cue", "Spec_cue"}
 tokenizer_ner = AutoTokenizer.from_pretrained("IIC/RigoBERTa-Clinical", trim_offsets=False, use_fast=True)
 model_ner = AutoModel.from_pretrained("IIC/RigoBERTa-Clinical").to(device)
 
-lemmatizer = load_lemmatizer(device)
+_lemmatizer = None
 ###
 
 def classification_report_ner(gold_ann: Any, pred_ann: Any, labels: list[str] | None = None, target_labels: list[str] | None = None, digits: int = 4, print_report: bool = True) -> dict[str, Any]:
@@ -557,7 +554,7 @@ def series_to_striding_ner_windows(serie, ann_info: Any | None = None, *, tokeni
     lemmatized_token_data = None
 
     if lemma:
-        text, lemmatized_token_data = run_lemmatizer(lemmatizer, text)
+        text, lemmatized_token_data = lemmatize_training_text(text)
 
     # Tokenize full doc no special tokens
     enc_full = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True, truncation=False)
@@ -904,8 +901,21 @@ def ner_collate_fn(batch, ignore_o_labels: bool = False, o_label_id: int | None 
 
 #     return {"data": data}
 
-def initialize_span_ner_model(ctx: "PipelineContext", encoder: Any, num_labels: int, id2label: dict, label2id: dict, tokenizer: Any, checkpoint_name: str | None, skip_incomplete_spans: bool, source_label2id: dict[str, int] | None = None, target_label2id: dict[str, int] | None = None, freeze_encoder: bool = False, base_encoder_name: str = None) -> Span_NERClassifier:
-    MedLexSp = read_dsv_single(ctx.paths.docs_dir / "MedLexSp_v2/lexicon/MedLexSp_v2.dsv", header=None, names=["umls_cui", "lemma", "variant_forms", "pos", "semantic_types", "semantic_group"])
+def lemmatize_training_text(text: str) -> tuple[str, list[dict]]:
+    global _lemmatizer
+
+    # Importar lemma_utils ya carga MedLexSpPOS, por eso debe estar aquí.
+    from .utils.lemma_utils import load_lemmatizer, run_lemmatizer
+
+    if _lemmatizer is None:
+        _lemmatizer = load_lemmatizer(device)
+
+    return run_lemmatizer(_lemmatizer, text)
+
+def initialize_span_ner_model(ctx: "PipelineContext", encoder: Any, num_labels: int, id2label: dict, label2id: dict, tokenizer: Any, checkpoint_name: str | None, skip_incomplete_spans: bool, source_label2id: dict[str, int] | None = None, target_label2id: dict[str, int] | None = None, freeze_encoder: bool = False, base_encoder_name: str = None, training: bool = False) -> Span_NERClassifier:
+    MedLexSp = None
+    if training:
+        MedLexSp = read_dsv_single(ctx.paths.docs_dir / "MedLexSp_v2/lexicon/MedLexSp_v2.dsv", header=None, names=["umls_cui", "lemma", "variant_forms", "pos", "semantic_types", "semantic_group"])
     if base_encoder_name is None:
         encoder_use = encoder
         tokenizer_use = tokenizer

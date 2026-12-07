@@ -17,9 +17,7 @@ from .utils.ann_utils import (
     normalize_ann_lines, parse_brat_text_boundaries
 )
 from .utils.re_utils import (
-    build_position_arrays_for_special_tokens,
     entity_sentence_index,
-    marked_sentence_bounds,
     pad_re_input,
     sentence_spans_until_period,
     token_indices_for_marked_bounds,
@@ -262,7 +260,7 @@ def selected_att_sentence_indices(entity_sentence_idx: int, num_sentences: int, 
     return list(range(start, end))
 
 
-def build_att_entity_window(text: str, entity: dict[str, Any], tokenizer: Any, max_length: int, w: int, padding: bool = True) -> tuple[dict[str, Any] | None, str | None]:
+def build_att_entity_window(text: str, entity: dict[str, Any], tokenizer: Any, max_length: int, w: int, padding: bool = True, sentence_spans=None, document_encoding=None) -> tuple[dict[str, Any] | None, str | None]:
     """
     Builds a tokenized sentence window centered on an entity for attribute classification.
 
@@ -286,32 +284,36 @@ def build_att_entity_window(text: str, entity: dict[str, Any], tokenizer: Any, m
         `tuple[dict[str, Any] | None, str | None]`
             - Mapping containing the processed values.
     """
-    sentence_spans = sentence_spans_until_period(text)
+    sentence_spans = sentence_spans or sentence_spans_until_period(text)
     if not sentence_spans:
         return None, "Text has no sentence spans."
 
-    sentence_idx = entity_sentence_index(entity, sentence_spans)
+    sentence_idx = entity["sentence_index"] if "sentence_index" in entity else entity_sentence_index(entity, sentence_spans)
     if sentence_idx is None:
         return None, "Entity could not be assigned to a sentence."
 
-    marked_text, insertions = insert_att_markers(text, entity)
+    document_encoding = document_encoding or tokenizer(text, add_special_tokens=False, return_offsets_mapping=True, truncation=False)
+    full_ids, full_offsets = document_encoding["input_ids"], document_encoding["offset_mapping"]
+    start_marker = tokenizer.convert_tokens_to_ids(make_entity_marker("S", entity["label"], False))
+    end_marker = tokenizer.convert_tokens_to_ids(make_entity_marker("S", entity["label"], True))
     current_w = max(0, int(w))
     final = None
 
     while True:
         sentence_indices = selected_att_sentence_indices(sentence_idx, len(sentence_spans), current_w)
 
-        enc_full = tokenizer(marked_text, add_special_tokens=False, return_offsets_mapping=True, truncation=False)
-        full_ids = enc_full["input_ids"]
-        full_offsets = enc_full["offset_mapping"]
-
-        marked_start, marked_end = marked_sentence_bounds(sentence_indices, sentence_spans, insertions)
-        token_indices = token_indices_for_marked_bounds(full_offsets, marked_start, marked_end)
-        selected_ids = [full_ids[idx] for idx in token_indices]
+        window_start, window_end = sentence_spans[min(sentence_indices)][0], sentence_spans[max(sentence_indices)][1]
+        token_indices = token_indices_for_marked_bounds(full_offsets, window_start, window_end)
+        entity_tokens = [idx for idx in token_indices if full_offsets[idx][0] < int(entity["end"]) and full_offsets[idx][1] > int(entity["start"])]
+        selected_ids, selected_positions = [], []
+        for token_idx in token_indices:
+            if entity_tokens and token_idx == entity_tokens[0]: selected_ids.append(start_marker); selected_positions.append(token_idx)
+            selected_ids.append(full_ids[token_idx]); selected_positions.append(token_idx)
+            if entity_tokens and token_idx == entity_tokens[-1]: selected_ids.append(end_marker); selected_positions.append(token_idx)
 
         input_ids = [int(tokenizer.cls_token_id)] + list(selected_ids) + [int(tokenizer.sep_token_id)]
         if len(input_ids) <= max_length:
-            final = (sentence_indices, marked_start, marked_end, full_ids, token_indices, current_w)
+            final = (selected_ids, selected_positions, current_w)
             break
 
         if current_w > 0:
@@ -320,11 +322,12 @@ def build_att_entity_window(text: str, entity: dict[str, Any], tokenizer: Any, m
 
         return None, "Entity window could not be computed with w=0 because the entity sentence exceeds max_length."
 
-    sentence_indices, marked_start, marked_end, full_ids, token_indices, final_w = final
-    selected_ids = [full_ids[idx] for idx in token_indices]
+    selected_ids, selected_positions, final_w = final
     input_ids = [int(tokenizer.cls_token_id)] + list(selected_ids) + [int(tokenizer.sep_token_id)]
     attention_mask = [1] * len(input_ids)
-    original_position_ids, position_ids = build_position_arrays_for_special_tokens(input_ids, selected_ids, token_indices)
+    original_position_ids = [None] + selected_positions + [None]
+    min_position = min(selected_positions) if selected_positions else 0
+    position_ids = [-1 if pos is None else pos - min_position for pos in original_position_ids]
 
     if padding:
         pad_length = max_length - len(input_ids)
@@ -336,7 +339,10 @@ def build_att_entity_window(text: str, entity: dict[str, Any], tokenizer: Any, m
         position_ids = position_ids + [-1] * pad_length
 
     marker_positions = {}
-    marker_token_ids = {insertion["text"]: tokenizer.convert_tokens_to_ids(insertion["text"]) for insertion in insertions}
+    marker_token_ids = {
+        make_entity_marker("S", str(entity["label"]), False): start_marker,
+        make_entity_marker("S", str(entity["label"]), True): end_marker,
+    }
     for pos, input_id in enumerate(input_ids):
         for marker, marker_id in marker_token_ids.items():
             if marker_id is not None and int(input_id) == int(marker_id):
@@ -511,6 +517,7 @@ def att_collate_fn(batch: list[dict[str, Any]]) -> dict[str, Any]:
     file_names = []
 
     labels_present = any(item.get("attribute_labels") is not None for item in batch)
+    batch_max_length = max((len(example["input_ids"]) for item in batch for example in item["examples"]), default=0)
 
     for batch_text_idx, item in enumerate(batch):
         examples = item["examples"]
@@ -520,7 +527,7 @@ def att_collate_fn(batch: list[dict[str, Any]]) -> dict[str, Any]:
         file_names.append(item["file_name"])
 
         for example_idx, example in enumerate(examples):
-            input_ids_padded, attention_mask_padded = pad_re_input(example)
+            input_ids_padded, attention_mask_padded = pad_re_input(example, batch_max_length)
 
             input_ids.append(input_ids_padded)
             attention_mask.append(attention_mask_padded)

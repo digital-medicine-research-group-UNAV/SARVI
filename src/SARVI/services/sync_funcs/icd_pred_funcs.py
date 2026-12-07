@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import torch
+import warnings
 import numpy as np
 import pandas as pd
 from typing import TYPE_CHECKING
@@ -55,6 +56,12 @@ def prepare_data(data: pd.DataFrame, data_ann: pd.DataFrame | None = None, file_
 
     for row_pos, (_, row) in enumerate(tqdm(data.iterrows(), total=len(data), desc="Preparing data for ICD10 prediction", unit="text")):
         ann_row = annotation_row_for_data_row(row, data_ann, row_pos)
+        if ann_row is None:
+            warnings.warn(
+                f"No .ann annotation found for file {row[file_col]}; skipping this text for ICD10 prediction.",
+                RuntimeWarning,
+            )
+            continue
         diagnosis_list, code_list = extract_diso_diagnoses(str(row[text_col]), ann_row, t_col=t_col, code_col=code_col, output_only_max_conf=output_only_max_conf, output_only_judged_if_possible=output_only_judged_if_possible)
 
         diagnoses.extend(diagnosis_list)
@@ -497,6 +504,9 @@ def run_icd_classifier(model: ICD10Predictor_HS_Head | ICD10Predictor_NO_HS, dat
 
     else:
         # ---- INFERENCE / EVALUATION ----
+        model = torch.compile(model)
+        if hs and criterion is not None:
+            criterion = torch.compile(criterion)
         model.eval()
         if hs and criterion is not None:
             criterion.eval()

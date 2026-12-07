@@ -138,21 +138,35 @@ def run_lemmatizer(lemmatizer: stanza.Pipeline, text: str):
 
     lemmatized_tokens = []
     token_data = []
+    lemma_cursor = 0
 
     for sentence in doc.sentences:
         for word in sentence.words:
             original_text = word.text
             pos = word.pos
-            lemma = word.lemma
+            lemma = word.lemma or original_text
 
             lexicon_result = get_pos_from_lexicon(original_text.lower(), pos, POSData)
 
             if lexicon_result:
                 pos, lemma = lexicon_result
 
+            lemma = str(lemma)
+            lemma_start = lemma_cursor
+            lemma_end = lemma_start + len(lemma)
             lemmatized_tokens.append(lemma)
 
-            token_data.append({"text": original_text, "lemma": lemma, "pos": pos})
+            token_data.append({
+                "text": original_text,
+                "lemma": lemma,
+                "pos": pos,
+                "original_start": getattr(word, "start_char", None),
+                "original_end": getattr(word, "end_char", None),
+                "lemma_start": lemma_start,
+                "lemma_end": lemma_end,
+            })
+            # Tokens in ``lemmatized_text`` are joined by one ASCII space.
+            lemma_cursor = lemma_end + 1
 
     lemmatized_text = " ".join(lemmatized_tokens)
 

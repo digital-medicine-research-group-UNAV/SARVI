@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import random
+import os
 import warnings
 from typing import Any
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pandas as pd
@@ -32,7 +34,7 @@ from ..common.utils.nn_utils import (
     ensure_entity_marker_tokens
 )
 from ..common.utils.re_utils import (
-    resolve_max_length
+    resolve_max_length, sentence_spans_until_period, entity_sentence_index
 )
 
 
@@ -61,6 +63,7 @@ def prepare_data(data: pd.DataFrame, data_ann: pd.DataFrame, entity_label: str, 
     preparation_warnings = []
     file_names = []
     ann_by_file = {row[file_col]: row for _, row in data_ann.iterrows()}
+    executor = ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1))
 
     for _, text_info in tqdm(data.iterrows(), total=len(data), desc="Preparing data for ATT prediction: Entities and marked contexts", unit="text"):
         file_name = text_info[file_col]
@@ -68,15 +71,22 @@ def prepare_data(data: pd.DataFrame, data_ann: pd.DataFrame, entity_label: str, 
         ann_info = ann_by_file.get(file_name)
 
         if ann_info is None:
-            raise ValueError(f"No annotation row found for file {file_name}")
+            warning_message = f"No .ann annotation found for file {file_name}; skipping this text for ATT prediction."
+            preparation_warnings.append({"file_name": file_name, "message": warning_message})
+            warnings.warn(warning_message, RuntimeWarning)
+            continue
 
         entities = parse_att_target_entities(ann_info, entity_label, t_col=t_col)
         attributes = parse_att_attributes(ann_info, a_col=a_col) if a_col in data_ann.columns else []
+        sentence_spans = sentence_spans_until_period(text)
+        for entity in entities:
+            entity["sentence_index"] = entity_sentence_index(entity, sentence_spans)
+        document_encoding = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True, truncation=False) if entities else None
+        prepared_entities = executor.map(lambda entity: build_att_entity_window(text=text, entity=entity, tokenizer=tokenizer, max_length=resolved_max_length, w=w, padding=padding, sentence_spans=sentence_spans, document_encoding=document_encoding), entities)
 
         examples = []
         attribute_labels = []
-        for entity in entities:
-            example, warning_message = build_att_entity_window(text=text, entity=entity, tokenizer=tokenizer, max_length=resolved_max_length, w=w, padding=padding)
+        for entity, (example, warning_message) in zip(entities, prepared_entities):
             if warning_message is not None:
                 warning = {"file_name": file_name, "entity_id": entity.get("id"), "message": warning_message}
                 preparation_warnings.append(warning)
@@ -95,6 +105,8 @@ def prepare_data(data: pd.DataFrame, data_ann: pd.DataFrame, entity_label: str, 
         data_prepared.append(examples)
         all_attribute_labels.append(attribute_labels)
         file_names.append(file_name)
+
+    executor.shutdown()
 
     if return_tokenizer:
         return data_prepared, all_attribute_labels, file_names, preparation_warnings, tokenizer
@@ -290,6 +302,7 @@ def run_att_classifier(model: "ATTClassifier", data_loader: DataLoader, device: 
             model.load_state_dict(best_model_state)
             model.to(device)
     else:
+        model = torch.compile(model)
         model.eval()
 
         eval_losses = []

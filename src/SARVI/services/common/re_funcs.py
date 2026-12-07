@@ -20,8 +20,8 @@ from .utils.re_utils import (
     pad_re_input,
     re_marker_position_ids, re_sep_position_id,
     entity_sentence_index, token_indices_for_marked_bounds,
-    selected_sentence_groups, marked_sentence_bounds, sentence_spans_until_period,
-    build_position_arrays_for_special_tokens, make_entity_marker, build_re_input_ids_with_one_sep, insert_pair_markers
+    selected_sentence_groups, sentence_spans_until_period,
+    make_entity_marker, build_re_input_ids_with_one_sep
 )
 
 if TYPE_CHECKING:
@@ -226,6 +226,7 @@ def re_collate_fn(batch: list[dict[str, Any]]) -> dict[str, Any]:
     ##############################
 
     labels_present = any(item.get("relation_labels") is not None for item in batch)
+    batch_max_length = max((len(example["input_ids"]) for item in batch for example in item["examples"]), default=0)
 
     for batch_text_idx, item in enumerate(batch):
         examples = item["examples"]
@@ -235,7 +236,7 @@ def re_collate_fn(batch: list[dict[str, Any]]) -> dict[str, Any]:
         file_names.append(item["file_name"])
 
         for example_idx, example in enumerate(examples):
-            input_ids_padded, attention_mask_padded = pad_re_input(example)
+            input_ids_padded, attention_mask_padded = pad_re_input(example, batch_max_length)
 
             input_ids.append(input_ids_padded)
             attention_mask.append(attention_mask_padded)
@@ -445,17 +446,35 @@ def remap_re_relation_labels(relation_labels: list[list[str | int]], label2id: d
 
     return remapped_relation_labels
 
-def build_re_pair_window(text: str, left_entity: dict[str, Any], right_entity: dict[str, Any], tokenizer: Any, max_length: int, w: int, v: int, padding: bool = True) -> tuple[dict[str, Any] | None, str | None]:
-    sentence_spans = sentence_spans_until_period(text)
+def build_re_pair_window(text: str, left_entity: dict[str, Any], right_entity: dict[str, Any], tokenizer: Any, max_length: int, w: int, v: int, padding: bool = True, sentence_spans=None, document_encoding=None) -> tuple[dict[str, Any] | None, str | None]:
+    sentence_spans = sentence_spans or sentence_spans_until_period(text)
     if not sentence_spans:
         return None, "Text has no sentence spans."
 
-    left_sentence_idx = entity_sentence_index(left_entity, sentence_spans)
-    right_sentence_idx = entity_sentence_index(right_entity, sentence_spans)
+    left_sentence_idx = left_entity["sentence_index"] if "sentence_index" in left_entity else entity_sentence_index(left_entity, sentence_spans)
+    right_sentence_idx = right_entity["sentence_index"] if "sentence_index" in right_entity else entity_sentence_index(right_entity, sentence_spans)
     if left_sentence_idx is None or right_sentence_idx is None:
         return None, "At least one entity could not be assigned to a sentence."
 
-    marked_text, insertions = insert_pair_markers(text, left_entity, right_entity)
+    document_encoding = document_encoding or tokenizer(text, add_special_tokens=False, return_offsets_mapping=True, truncation=False)
+    full_ids = document_encoding["input_ids"]
+    full_offsets = document_encoding["offset_mapping"]
+
+    def marked_context(sentence_indices):
+        start, end = sentence_spans[min(sentence_indices)][0], sentence_spans[max(sentence_indices)][1]
+        token_indices = token_indices_for_marked_bounds(full_offsets, start, end)
+        before, after = {}, {}
+        for entity, role in ((left_entity, "S"), (right_entity, "O")):
+            entity_tokens = [idx for idx in token_indices if full_offsets[idx][0] < int(entity["end"]) and full_offsets[idx][1] > int(entity["start"])]
+            if entity_tokens:
+                before.setdefault(entity_tokens[0], []).append(tokenizer.convert_tokens_to_ids(make_entity_marker(role, entity["label"], False)))
+                after.setdefault(entity_tokens[-1], []).append(tokenizer.convert_tokens_to_ids(make_entity_marker(role, entity["label"], True)))
+        ids, positions = [], []
+        for token_idx in token_indices:
+            ids.extend(before.get(token_idx, [])); positions.extend([token_idx] * len(before.get(token_idx, [])))
+            ids.append(full_ids[token_idx]); positions.append(token_idx)
+            ids.extend(after.get(token_idx, [])); positions.extend([token_idx] * len(after.get(token_idx, [])))
+        return ids, positions
 
     current_v = max(0, int(v))
     current_w = max(0, int(w))
@@ -466,28 +485,18 @@ def build_re_pair_window(text: str, left_entity: dict[str, Any], right_entity: d
     while True:
         left_sent_indices, right_sent_indices, middle_sentence_count = selected_sentence_groups(left_sentence_idx, right_sentence_idx, len(sentence_spans), current_w, current_v)
 
-        enc_full = tokenizer(marked_text, add_special_tokens=False, return_offsets_mapping=True, truncation=False)
-        full_ids = enc_full["input_ids"]
-        full_offsets = enc_full["offset_mapping"]
-
-        left_marked_start, left_marked_end = marked_sentence_bounds(left_sent_indices, sentence_spans, insertions)
-        left_token_indices = token_indices_for_marked_bounds(full_offsets, left_marked_start, left_marked_end)
-        left_ids = [full_ids[idx] for idx in left_token_indices]
+        left_ids, left_positions = marked_context(left_sent_indices)
 
         if right_sent_indices is None:
-            right_marked_start = None
-            right_marked_end = None
-            right_token_indices = None
             right_ids = None
+            right_positions = []
             total_length = len(build_re_input_ids_with_one_sep(tokenizer, left_ids))
         else:
-            right_marked_start, right_marked_end = marked_sentence_bounds(right_sent_indices, sentence_spans, insertions)
-            right_token_indices = token_indices_for_marked_bounds(full_offsets, right_marked_start, right_marked_end)
-            right_ids = [full_ids[idx] for idx in right_token_indices]
+            right_ids, right_positions = marked_context(right_sent_indices)
             total_length = len(build_re_input_ids_with_one_sep(tokenizer, left_ids, right_ids))
 
         if total_length <= max_length:
-            final = (left_sent_indices, right_sent_indices, left_marked_start, left_marked_end, right_marked_start, right_marked_end, full_ids, full_offsets, left_token_indices, right_token_indices, current_w, current_v, middle_sentence_count)
+            final = (left_ids, right_ids, left_positions, right_positions, current_w, current_v, middle_sentence_count)
             break
 
         if current_v > 0:
@@ -499,17 +508,15 @@ def build_re_pair_window(text: str, left_entity: dict[str, Any], right_entity: d
 
         return None, "Pair could not be computed with v=0 and w=0 because the entity sentences exceed max_length."
 
-    (left_sent_indices, right_sent_indices, left_marked_start, left_marked_end, right_marked_start, right_marked_end, full_ids, full_offsets, left_token_indices, right_token_indices, final_w, final_v, middle_sentence_count) = final
-
-    left_ids = [full_ids[idx] for idx in left_token_indices]
-    if right_token_indices is None:
-        right_ids = None
+    left_ids, right_ids, left_positions, right_positions, final_w, final_v, middle_sentence_count = final
+    if right_ids is None:
         input_ids = build_re_input_ids_with_one_sep(tokenizer, left_ids)
     else:
-        right_ids = [full_ids[idx] for idx in right_token_indices]
         input_ids = build_re_input_ids_with_one_sep(tokenizer, left_ids, right_ids)
     attention_mask = [1] * len(input_ids)
-    original_position_ids, position_ids = build_position_arrays_for_special_tokens(input_ids, list(left_ids) + list(right_ids or []), list(left_token_indices) + list(right_token_indices or []))
+    original_position_ids = [None] + left_positions + [None] + right_positions
+    min_position = min(left_positions + right_positions) if left_positions or right_positions else 0
+    position_ids = [-1 if pos is None else pos - min_position for pos in original_position_ids]
 
     if padding:
         pad_length = max_length - len(input_ids)
@@ -520,19 +527,19 @@ def build_re_pair_window(text: str, left_entity: dict[str, Any], right_entity: d
         original_position_ids = original_position_ids + [None] * pad_length
         position_ids = position_ids + [-1] * pad_length
 
-    marker_positions = {}
-    marker_token_ids = {insertion["text"]: tokenizer.convert_tokens_to_ids(insertion["text"]) for insertion in insertions}
-    for pos, input_id in enumerate(input_ids):
-        for marker, marker_id in marker_token_ids.items():
-            if marker_id is not None and int(input_id) == int(marker_id):
-                marker_positions.setdefault(marker, []).append(pos)
-
     required_markers = [
         make_entity_marker("S", str(left_entity["label"]), closing=False),
         make_entity_marker("S", str(left_entity["label"]), closing=True),
         make_entity_marker("O", str(right_entity["label"]), closing=False),
         make_entity_marker("O", str(right_entity["label"]), closing=True),
     ]
+    marker_positions = {}
+    marker_token_ids = {marker: tokenizer.convert_tokens_to_ids(marker) for marker in required_markers}
+    for pos, input_id in enumerate(input_ids):
+        for marker, marker_id in marker_token_ids.items():
+            if marker_id is not None and int(input_id) == int(marker_id):
+                marker_positions.setdefault(marker, []).append(pos)
+
     missing_markers = [marker for marker in required_markers if not marker_positions.get(marker)]
     if missing_markers:
         return None, f"Pair could not be computed because required entity markers are missing from the selected tokens: {missing_markers}."
